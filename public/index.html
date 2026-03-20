@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MagnetDep — Video Streamer</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #0d0d0d;
+      color: #e0e0e0;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 2rem 1rem;
+      gap: 1.5rem;
+    }
+
+    h1 {
+      font-size: 1.4rem;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      color: #ffffff;
+    }
+
+    .notice {
+      font-size: 0.78rem;
+      color: #888;
+      text-align: center;
+      max-width: 560px;
+    }
+
+    .input-row {
+      display: flex;
+      width: 100%;
+      max-width: 680px;
+      gap: 0.5rem;
+    }
+
+    #magnetInput {
+      flex: 1;
+      padding: 0.65rem 0.9rem;
+      border: 1px solid #333;
+      border-radius: 6px;
+      background: #1a1a1a;
+      color: #e0e0e0;
+      font-size: 0.9rem;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+
+    #magnetInput:focus { border-color: #555; }
+
+    #streamBtn {
+      padding: 0.65rem 1.2rem;
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #fff;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.2s;
+      white-space: nowrap;
+    }
+
+    #streamBtn:hover { background: #1d4ed8; }
+    #streamBtn:disabled { background: #374151; cursor: not-allowed; }
+
+    #status {
+      font-size: 0.85rem;
+      min-height: 1.2em;
+      color: #9ca3af;
+    }
+
+    #status.error { color: #f87171; }
+    #status.ok    { color: #4ade80; }
+
+    #videoWrap {
+      width: 100%;
+      max-width: 900px;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      display: none;
+    }
+
+    #player {
+      width: 100%;
+      display: block;
+      max-height: 70vh;
+      background: #000;
+    }
+
+    #stopBtn {
+      display: none;
+      padding: 0.5rem 1rem;
+      border: 1px solid #374151;
+      border-radius: 6px;
+      background: transparent;
+      color: #9ca3af;
+      font-size: 0.82rem;
+      cursor: pointer;
+      transition: color 0.2s, border-color 0.2s;
+    }
+
+    #stopBtn:hover { color: #f87171; border-color: #f87171; }
+  </style>
+</head>
+<body>
+  <h1>MagnetDep — Video Streamer</h1>
+
+  <p class="notice">
+    Paste a magnet URI for video content you have rights to access.
+    The first playable video file will be streamed directly in your browser.
+    No content is uploaded, shared, or stored beyond your session.
+  </p>
+
+  <div class="input-row">
+    <input
+      id="magnetInput"
+      type="text"
+      placeholder="magnet:?xt=urn:btih:…"
+      autocomplete="off"
+      spellcheck="false"
+    />
+    <button id="streamBtn">Stream</button>
+  </div>
+
+  <p id="status"></p>
+
+  <div id="videoWrap">
+    <video
+      id="player"
+      controls
+      autoplay
+      preload="metadata"
+    ></video>
+  </div>
+
+  <button id="stopBtn">Stop &amp; remove torrent</button>
+
+  <script>
+    const magnetInput = document.getElementById('magnetInput');
+    const streamBtn   = document.getElementById('streamBtn');
+    const status      = document.getElementById('status');
+    const videoWrap   = document.getElementById('videoWrap');
+    const player      = document.getElementById('player');
+    const stopBtn     = document.getElementById('stopBtn');
+
+    let currentInfoHash = null;
+
+    function setStatus(msg, type = '') {
+      status.textContent = msg;
+      status.className = type;
+    }
+
+    function reset() {
+      player.pause();
+      player.removeAttribute('src');
+      player.load();
+      videoWrap.style.display = 'none';
+      stopBtn.style.display   = 'none';
+      currentInfoHash = null;
+    }
+
+    async function stopTorrent(infoHash) {
+      try {
+        await fetch(`/stream/${infoHash}`, { method: 'DELETE' });
+      } catch (_) { /* best-effort */ }
+    }
+
+    stopBtn.addEventListener('click', async () => {
+      if (currentInfoHash) {
+        await stopTorrent(currentInfoHash);
+        reset();
+        setStatus('Torrent removed.', 'ok');
+      }
+    });
+
+    streamBtn.addEventListener('click', async () => {
+      const magnet = magnetInput.value.trim();
+
+      if (!magnet.startsWith('magnet:')) {
+        setStatus('Please enter a valid magnet URI (starts with "magnet:").', 'error');
+        return;
+      }
+
+      // Stop any previous torrent
+      if (currentInfoHash) {
+        await stopTorrent(currentInfoHash);
+        reset();
+      }
+
+      streamBtn.disabled = true;
+      setStatus('Connecting to peers and resolving metadata…');
+
+      let data;
+      try {
+        const response = await fetch('/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ magnet }),
+        });
+        data = await response.json();
+        if (!response.ok) throw new Error(data.error || response.statusText);
+      } catch (err) {
+        setStatus(err.message || 'Failed to start stream.', 'error');
+        streamBtn.disabled = false;
+        return;
+      }
+
+      // Extract infoHash from returned URL  (/stream/<infoHash>)
+      const parts = data.fileUrl.split('/');
+      currentInfoHash = parts[parts.length - 1];
+
+      player.src = data.fileUrl;
+      videoWrap.style.display = 'block';
+      stopBtn.style.display   = 'inline-block';
+      streamBtn.disabled = false;
+      setStatus('Streaming — buffering may take a moment.', 'ok');
+    });
+
+    // Allow Enter key in the input
+    magnetInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') streamBtn.click();
+    });
+  </script>
+</body>
+</html>
