@@ -1,0 +1,2 @@
+# MagnetDep
+Magnet link streamer
