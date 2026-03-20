@@ -5,39 +5,10 @@ import parseRange from 'range-parser';
 import WebTorrent from 'webtorrent';
 
 // ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-interface TorrentFile {
-  name: string;
-  length: number;
-  path: string;
-  createReadStream(opts?: { start?: number; end?: number }): NodeJS.ReadableStream;
-}
-
-interface Torrent {
-  infoHash: string;
-  files: TorrentFile[];
-  on(event: string, cb: (...args: unknown[]) => void): void;
-  destroy(cb?: (err?: Error) => void): void;
-}
-
-// ---------------------------------------------------------------------------
 // Singleton WebTorrent client
 // ---------------------------------------------------------------------------
 
-const client = new (WebTorrent as unknown as new () => {
-  add(
-    magnet: string,
-    cb: (torrent: Torrent) => void,
-  ): void;
-  get(infoHashOrMagnet: string): Torrent | null;
-  remove(
-    infoHashOrMagnet: string,
-    opts: Record<string, unknown>,
-    cb?: (err?: Error) => void,
-  ): void;
-})();
+const client = new (WebTorrent as unknown as WebTorrent.WebTorrent)();
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -51,7 +22,9 @@ function isVideo(filename: string): boolean {
   return VIDEO_MIME_PREFIXES.some((prefix) => mimeType.startsWith(prefix));
 }
 
-function pickVideoFile(files: TorrentFile[]): TorrentFile | undefined {
+function pickVideoFile(
+  files: WebTorrent.TorrentFile[],
+): WebTorrent.TorrentFile | undefined {
   return files.find((f) => isVideo(f.name));
 }
 
@@ -67,7 +40,7 @@ app.use(express.static(path.join(__dirname, '..', 'public')));
 // POST /stream  — add torrent, return streaming URL
 // ---------------------------------------------------------------------------
 
-app.post('/stream', (req: Request, res: Response) => {
+app.post('/stream', async (req: Request, res: Response): Promise<void> => {
   const { magnet } = req.body as { magnet?: string };
 
   if (!magnet || !magnet.trim().startsWith('magnet:')) {
@@ -78,7 +51,7 @@ app.post('/stream', (req: Request, res: Response) => {
   const sanitized = magnet.trim();
 
   // Re-use an already-loaded torrent if possible
-  const existing = client.get(sanitized);
+  const existing = await client.get(sanitized);
   if (existing) {
     const file = pickVideoFile(existing.files);
     if (!file) {
@@ -89,7 +62,8 @@ app.post('/stream', (req: Request, res: Response) => {
     return;
   }
 
-  client.add(sanitized, (torrent: Torrent) => {
+  // Add new torrent — the callback fires once metadata is available
+  client.add(sanitized, (torrent: WebTorrent.Torrent) => {
     const file = pickVideoFile(torrent.files);
     if (!file) {
       torrent.destroy();
@@ -104,9 +78,9 @@ app.post('/stream', (req: Request, res: Response) => {
 // GET /stream/:infoHash  — stream video with Range support (RFC 7233)
 // ---------------------------------------------------------------------------
 
-app.get('/stream/:infoHash', (req: Request, res: Response) => {
+app.get('/stream/:infoHash', async (req: Request, res: Response): Promise<void> => {
   const { infoHash } = req.params;
-  const torrent = client.get(infoHash);
+  const torrent = await client.get(infoHash);
 
   if (!torrent) {
     res.status(404).json({ error: 'Torrent not found. POST /stream first.' });
@@ -124,7 +98,7 @@ app.get('/stream/:infoHash', (req: Request, res: Response) => {
   const rangeHeader = req.headers['range'];
 
   if (!rangeHeader) {
-    // Full file response
+    // Full-file response (initial load, some browsers)
     res.writeHead(200, {
       'Content-Type': mimeType,
       'Content-Length': totalSize,
@@ -134,18 +108,17 @@ app.get('/stream/:infoHash', (req: Request, res: Response) => {
     return;
   }
 
-  // Parse range header
+  // Parse the Range header
   const ranges = parseRange(totalSize, rangeHeader, { combine: true });
 
   if (ranges === -1 || ranges === -2 || !Array.isArray(ranges) || ranges.length === 0) {
-    res.writeHead(416, {
-      'Content-Range': `bytes */${totalSize}`,
-    });
+    // -1 = unsatisfiable, -2 = malformed
+    res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
     res.end();
     return;
   }
 
-  // Only handle the first range (browser players send a single range)
+  // Browser video players always send a single range
   const { start, end } = ranges[0];
   const chunkSize = end - start + 1;
 
@@ -163,18 +136,18 @@ app.get('/stream/:infoHash', (req: Request, res: Response) => {
 // DELETE /stream/:infoHash  — remove torrent from client
 // ---------------------------------------------------------------------------
 
-app.delete('/stream/:infoHash', (req: Request, res: Response) => {
+app.delete('/stream/:infoHash', async (req: Request, res: Response): Promise<void> => {
   const { infoHash } = req.params;
-  const torrent = client.get(infoHash);
+  const torrent = await client.get(infoHash);
 
   if (!torrent) {
     res.status(404).json({ error: 'Torrent not found.' });
     return;
   }
 
-  torrent.destroy((err?: Error) => {
+  torrent.destroy({}, (err?: Error | string) => {
     if (err) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: typeof err === 'string' ? err : err.message });
       return;
     }
     res.json({ message: 'Torrent removed.' });
